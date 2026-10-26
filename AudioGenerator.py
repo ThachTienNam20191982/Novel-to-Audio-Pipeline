@@ -12,6 +12,7 @@ import re
 import multiprocessing
 import sys
 import config
+import unicodedata
 from multiprocessing import Process, Queue, Semaphore
 
 # pip install rich
@@ -79,10 +80,17 @@ def log(msg):
         f.write(line + "\n")
 
 # ================= READ =================
+import unicodedata   # ← thêm ở đầu file
+
 def read_text(path):
     if path.lower().endswith(".txt"):
-        return open(path, "r", encoding="utf-8", errors="ignore").read()
-    return docx2txt.process(path)
+        raw = open(path, "r", encoding="utf-8", errors="ignore").read()
+    else:
+        raw = docx2txt.process(path)
+
+    # 🔑 FIX: gộp combining marks → precomposed
+    raw = unicodedata.normalize("NFC", raw)
+    return raw
 
 # ================= SORT =================
 def natural_sort_key(s):
