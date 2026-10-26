@@ -1,5 +1,6 @@
 import time
 import os
+import sys
 import shutil
 import tempfile
 import base64
@@ -68,6 +69,21 @@ DIRECT_DOWNLOAD_TIMEOUT      = config.RAWDL_DIRECT_DOWNLOAD_TIMEOUT
 
 # Thư mục tạm chứa file vừa tải xuống trước khi đổi tên/di chuyển vào SAVE_PATH.
 DIRECT_DOWNLOAD_TMP_ROOT = os.path.join(tempfile.gettempdir(), "rawdl_dltmp")
+
+# ------------------------------------------------------------------------------
+# ===== PERSISTENT PROFILE CONFIG (lưu session đăng nhập) ======================
+# Đọc từ config.py nếu có (nên thêm vào mục "RawDowloader.py — CONFIG"), chưa
+# có thì dùng mặc định bên dưới nên file vẫn chạy được mà không cần sửa config.
+#   RAWDL_PROFILE_ENABLED   : True/False — bật/tắt dùng profile cố định
+#   RAWDL_PROFILE_DIR       : thư mục chứa profile (cookie đăng nhập nằm ở đây
+#                             → nhớ thêm vào .gitignore, đừng commit)
+#   RAWDL_PROFILE_LOGIN_URL : trang mở ra để đăng nhập; để "" thì tự dùng
+#                             URL chương đầu
+# ------------------------------------------------------------------------------
+PROFILE_ENABLED   = getattr(config, "RAWDL_PROFILE_ENABLED", True)
+PROFILE_DIR       = getattr(config, "RAWDL_PROFILE_DIR",
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".rawdl_profile"))
+PROFILE_LOGIN_URL = getattr(config, "RAWDL_PROFILE_LOGIN_URL", "")
 
 
 # ==============================================================================
@@ -324,7 +340,7 @@ def _setup_direct_download(driver):
     driver._direct_dl_dir = dl_dir
 
 
-def create_driver():
+def create_driver(profile_dir=None):
     options = uc.ChromeOptions()
     options.add_argument("--kiosk-printing")
     options.add_argument("--lang=vi-VN")
@@ -340,7 +356,15 @@ def create_driver():
         # không sẽ crash với lỗi "signal only works in main thread".
         # version_main=chrome_version: ép tải chromedriver đúng khớp bản
         # Chrome đang cài trên máy (xem get_local_chrome_version() ở trên).
-        driver = uc.Chrome(options=options, use_subprocess=True, version_main=chrome_version)
+        # profile_dir: thư mục profile cố định (giữ cookie/localStorage giữa các
+        # lần chạy, giống launch_persistent_context bên Playwright). None thì UC
+        # tự tạo profile tạm như trước đây.
+        uc_kwargs = {}
+        if profile_dir:
+            os.makedirs(profile_dir, exist_ok=True)
+            uc_kwargs["user_data_dir"] = os.path.abspath(profile_dir)
+        driver = uc.Chrome(options=options, use_subprocess=True,
+                           version_main=chrome_version, **uc_kwargs)
 
     # Tiêm script chống disable-devtool vào MỌI trang mới trong suốt phiên
     # làm việc của driver này (addScriptToEvaluateOnNewDocument chạy trước
@@ -1083,7 +1107,9 @@ def direct_download_pdf(driver, filename):
 # Các keyword tìm nút "Chương sau" — thêm vào nếu gặp site dùng chữ khác
 NEXT_CHAPTER_KEYWORDS = [
     "chương sau", "chương tiếp", "next chapter", "tiếp theo",
-    "trang sau", "next", "»", "→", "Tiếp", ">>", "Đọc tiếp", "Next", "Next Chapter"
+    "trang sau", "next", "»", "→", "Tiếp", ">>", "Đọc tiếp", 
+    "Next", "Next Chapter", "New Chapter",
+    "下一章"
 ]
 
 
@@ -1336,7 +1362,7 @@ def phase1_collect_urls():
         current_url = None
         next_index  = 1
 
-    driver = create_driver()
+    driver = create_driver(profile_dir=_master_profile())
 
     try:
         # Nếu resume, load trang cuối để tìm nút tiếp theo từ đó
@@ -1399,11 +1425,113 @@ def phase1_collect_urls():
 
 
 # ==============================================================================
+# ===== PERSISTENT PROFILE (đăng nhập 1 lần, dùng lại) =========================
+# ==============================================================================
+#
+# Cùng ý tưởng với launch_persistent_context(user_data_dir=...) của Playwright:
+# trỏ Chrome vào 1 thư mục profile cố định nên cookie/localStorage còn nguyên
+# giữa các lần chạy.
+#
+# Điểm khác cần xử lý: Chrome KHÔNG cho 2 tiến trình dùng chung 1 profile cùng
+# lúc, mà RawDownloader chạy nhiều worker song song. Vì vậy:
+#   - master   : đăng nhập tay 1 lần ở đây (Phase 1 cũng dùng, vì chỉ 1 driver)
+#   - worker_N : mỗi worker 1 bản sao của master (bỏ cache cho nhẹ), được đồng
+#                bộ lại từ master mỗi lần bắt đầu Phase 2.
+# WORKER_COUNT = 1 thì worker dùng thẳng master, không cần sao chép.
+
+_PROFILE_LOGIN_MARKER = os.path.join(PROFILE_DIR, ".login_done")
+
+_PROFILE_COPY_IGNORE = shutil.ignore_patterns(
+    "Cache", "Code Cache", "GPUCache", "GrShaderCache", "ShaderCache",
+    "DawnCache", "Crashpad", "BrowserMetrics*", "component_crx_cache",
+    "Singleton*", "lockfile",
+)
+
+
+def _master_profile():
+    return os.path.join(PROFILE_DIR, "master") if PROFILE_ENABLED else None
+
+
+def _worker_profile(worker_id):
+    if not PROFILE_ENABLED:
+        return None
+    if WORKER_COUNT <= 1:
+        return _master_profile()
+    return os.path.join(PROFILE_DIR, f"worker_{worker_id}")
+
+
+def _login_url():
+    if PROFILE_LOGIN_URL:
+        return PROFILE_LOGIN_URL
+    if CRAWL_MODE == "navigate" and URL_FIRST_CHAPTER:
+        return URL_FIRST_CHAPTER
+    try:
+        return URL_TEMPLATE.format(START_CHAPTER)
+    except Exception:
+        return URL_TEMPLATE
+
+
+def ensure_login(force=False):
+    """Lần đầu (hoặc chạy với --login): mở Chrome bằng profile master để bạn
+    đăng nhập tay, xong quay lại terminal nhấn ENTER. Các lần sau tự bỏ qua.
+
+    Nếu trang không cần đăng nhập, cứ nhấn ENTER ngay — lần sau sẽ không hỏi nữa.
+    """
+    if not PROFILE_ENABLED:
+        return
+    if os.path.exists(_PROFILE_LOGIN_MARKER) and not force:
+        return
+
+    if not sys.stdin or not sys.stdin.isatty():
+        print("[Profile] Chưa có session đăng nhập nhưng không có terminal tương tác "
+              "→ bỏ qua. Chạy tay với --login để đăng nhập.")
+        log("PROFILE: bỏ qua bước đăng nhập (không có terminal tương tác)")
+        return
+
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    url = _login_url()
+
+    print("=" * 70)
+    print(f"[Profile] Mở trình duyệt để đăng nhập: {url}")
+    print("[Profile] Đăng nhập xong, quay lại đây nhấn ENTER (đừng tắt cửa sổ Chrome")
+    print("[Profile] bằng tay — để chương trình tự đóng để session được ghi xuống đĩa).")
+    print("=" * 70)
+
+    driver = create_driver(profile_dir=_master_profile())
+    try:
+        driver.get(url)
+        input("Nhấn ENTER để lưu session và tiếp tục...")
+        with open(_PROFILE_LOGIN_MARKER, "w", encoding="utf-8") as f:
+            f.write("ok")
+        log(f"PROFILE: đã lưu session đăng nhập vào {_master_profile()}")
+    finally:
+        safe_quit(driver)
+
+
+def sync_profile_to_workers():
+    """Sao chép profile master sang từng worker (gọi trước khi chạy Phase 2)."""
+    if not PROFILE_ENABLED or WORKER_COUNT <= 1:
+        return
+    master = _master_profile()
+    if not os.path.isdir(master):
+        return
+
+    for i in range(WORKER_COUNT):
+        dst = _worker_profile(i)
+        try:
+            shutil.copytree(master, dst, ignore=_PROFILE_COPY_IGNORE, dirs_exist_ok=True)
+        except shutil.Error as e:
+            # Vài file đang bị khoá thì bỏ qua, phần còn lại đã được chép xong.
+            log_err(f"PROFILE: sao chép sang worker_{i} có file lỗi (bỏ qua): {e}")
+    log(f"PROFILE: đã đồng bộ master → {WORKER_COUNT} worker")
+
+
+# ==============================================================================
 # ===== WORKER =================================================================
 # ==============================================================================
 
-def worker(queue, completed_set, total, counter):
-    driver = create_driver()
+def worker(queue, completed_set, total, counter, worker_id=0):
+    driver = create_driver(profile_dir=_worker_profile(worker_id))
 
     while True:
         item = queue.get()
@@ -1462,6 +1590,7 @@ def worker(queue, completed_set, total, counter):
 
 def run_download(chapters):
     """Phase 2: Download song song các chương từ danh sách (index, url, filename)."""
+    sync_profile_to_workers()
     completed = load_completed()
     q         = Queue()
     total     = len(chapters)
@@ -1471,8 +1600,8 @@ def run_download(chapters):
         q.put(item)
 
     threads = []
-    for _ in range(WORKER_COUNT):
-        t = threading.Thread(target=worker, args=(q, completed, total, counter))
+    for worker_id in range(WORKER_COUNT):
+        t = threading.Thread(target=worker, args=(q, completed, total, counter, worker_id))
         t.start()
         threads.append(t)
 
@@ -1488,6 +1617,7 @@ def run_download(chapters):
 
 def main():
     log_session_start()
+    ensure_login(force="--login" in sys.argv)
 
     if DIRECT_DOWNLOAD_ENABLED:
         print(f"[Direct Download] BẬT — sẽ ưu tiên bấm nút: {DIRECT_DOWNLOAD_BUTTON_TEXTS}")
