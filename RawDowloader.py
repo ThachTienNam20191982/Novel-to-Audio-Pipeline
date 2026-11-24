@@ -80,7 +80,7 @@ DIRECT_DOWNLOAD_TMP_ROOT = os.path.join(tempfile.gettempdir(), "rawdl_dltmp")
 #   RAWDL_PROFILE_LOGIN_URL : trang mở ra để đăng nhập; để "" thì tự dùng
 #                             URL chương đầu
 # ------------------------------------------------------------------------------
-PROFILE_ENABLED   = getattr(config, "RAWDL_PROFILE_ENABLED", True)
+PROFILE_ENABLED   = getattr(config, "RAWDL_PROFILE_ENABLED", False)
 PROFILE_DIR       = getattr(config, "RAWDL_PROFILE_DIR",
                             os.path.join(os.path.dirname(os.path.abspath(__file__)), ".rawdl_profile"))
 PROFILE_LOGIN_URL = getattr(config, "RAWDL_PROFILE_LOGIN_URL", "")
@@ -644,26 +644,72 @@ def step_isolate_and_rebuild(driver):
                 .replace(/>/g, '&gt;');
         }
 
-        // Tìm tiêu đề chương ĐẦY ĐỦ ("Chương 1: Tên chương").
-        // Lỗi cũ: <title> của trang và các phần tử "lá" thường chỉ chứa mỗi
-        // "Chương 1", còn phần tên chương nằm chung trong 1 thẻ cha (h1/h2/a...)
-        // có nhiều <span> con -> bị bỏ sót. Ở đây quét MỌI phần tử (kể cả phần
-        // tử có con), lấy innerText thật (đúng thứ hiển thị trên màn hình), chỉ
-        // nhận text bắt đầu bằng "Chương <số>", rồi chọn ứng viên DÀI NHẤT.
+        // Cách mới, chỉ dùng thông tin gắn với CHÍNH trang đang mở, theo thứ tự:
+        //   1. Link trong trang trỏ về đúng URL hiện tại (mục lục luôn ghi đúng
+        //      tên chương của URL đó, kể cả khi số trong tên chương lệch số trong
+        //      URL, vd URL /chuong/401 nhưng tên là "Chương 400").
+        //   2. Thẻ <title> của trang.
+        //   3. Heading h1-h4 nằm NGOÀI mục lục/menu/link.
+        //   4. Quét cũ, nhưng bỏ mọi phần tử nằm trong link/danh sách/menu.
         function findChapterTitleStrict() {
-            const START_RE = /^[\[\(\s]*(chương|chuong|chapter)\s*(\d+)/i;
-            const NAV_RE   = /chương\s*(trước|sau|tiếp)|chuong\s*(truoc|sau|tiep)|(prev(ious)?|next)\s*chapter|mục\s*lục/i;
-            const SKIP     = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'OPTION', 'SELECT', 'TITLE', 'HEAD', 'META', 'LINK']);
+            const START_RE      = /^[\[\(\s]*(chương|chuong|chapter)\s*(\d+)/i;
+            const LABEL_ONLY_RE = /^[\[\(\s]*(chương|chuong|chapter)\s*\d+\s*[\]\)]*\s*$/i;
+            const NAV_RE        = /chương\s*(trước|sau|tiếp)|chuong\s*(truoc|sau|tiep)|(prev(ious)?|next)\s*chapter|mục\s*lục/i;
+            const SKIP          = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'OPTION', 'SELECT', 'TITLE', 'HEAD', 'META', 'LINK']);
+            const BAD_ANCESTOR  = 'a, li, option, select, nav, aside, footer';
 
-            // Số chương trong URL (vd .../chuong-1/ -> 1) để loại các mục
-            // "Chương 2, Chương 3..." nằm trong menu/mục lục cùng trang.
-            const um = window.location.pathname.match(/(?:chuong|chapter|chap)[-_]?(\d+)/i);
+            function clean(t) {
+                return String(t || '').replace(/\s+/g, ' ').replace(/^\[+\s*|\s*\]+$/g, '').trim();
+            }
+            function isTitle(t) {
+                return t.length >= 4 && t.length <= 150 && START_RE.test(t) && !NAV_RE.test(t);
+            }
+            // Có kèm tên chương (không chỉ mỗi nhãn "Chương 4")
+            function isFull(t) {
+                return isTitle(t) && !LABEL_ONLY_RE.test(t);
+            }
+
+            // ---- Cách 1: link trỏ về đúng URL hiện tại ----
+            // Nhiều link cùng trỏ về 1 URL (nhãn ngắn "Chương 4" ở dropdown, tên
+            // đầy đủ ở mục lục) đều là CÙNG 1 chương -> lấy cái dài nhất là an toàn.
+            const curPath = window.location.pathname.replace(/\/+$/, '');
+            let best = null;
+            document.querySelectorAll('a[href]').forEach(a => {
+                let p;
+                try {
+                    p = new URL(a.href, window.location.href).pathname.replace(/\/+$/, '');
+                } catch (e) { return; }
+                if (p !== curPath) return;
+                const t = clean(a.innerText || a.textContent);
+                if (isFull(t) && (!best || t.length > best.length)) best = t;
+            });
+            if (best) return best;
+
+            // ---- Cách 2: thẻ <title> ("Chương 4: Một phế vật - Tên truyện") ----
+            // Chỉ tách ở dấu gạch NGĂN CÁCH có khoảng trắng 2 bên, để không cắt
+            // nhầm từ ghép có gạch nối.
+            const titleParts = (document.title || '').split(/\s+[-–—|]\s+/).map(clean);
+            for (const t of titleParts) {
+                if (isFull(t)) return t;
+            }
+
+            // ---- Cách 3: heading nằm ngoài mục lục/menu/link ----
+            for (const h of document.querySelectorAll('h1, h2, h3, h4')) {
+                if (h.closest(BAD_ANCESTOR)) continue;
+                const t = clean(h.innerText || h.textContent);
+                if (isFull(t)) return t;
+            }
+
+            // ---- Cách 4: quét cũ (dự phòng) ----
+            // Số chương trong URL, chấp nhận cả dạng chuong-4, chuong_4, chuong/4.
+            const um = window.location.pathname.match(/(?:chuong|chapter|chap)[-_\/]?(\d+)/i);
             const urlNum = um ? parseInt(um[1], 10) : null;
 
             function collect(useUrlNum) {
                 const found = [];
                 document.querySelectorAll('body *').forEach(el => {
                     if (SKIP.has(el.tagName)) return;
+                    if (el.closest(BAD_ANCESTOR)) return;
                     if ((el.textContent || '').length > 300) return;  // lọc rẻ trước khi gọi innerText
                     let t = (el.innerText || '').trim();
                     if (t.length < 4) return;
@@ -673,7 +719,7 @@ def step_isolate_and_rebuild(driver):
                         if (!/^H[1-4]$/.test(el.tagName)) return;
                         t = t.split(/\n+/).map(s => s.trim()).filter(Boolean).join(' ');
                     }
-                    t = t.replace(/^\[+\s*|\s*\]+$/g, '').replace(/\s+/g, ' ').trim();
+                    t = clean(t);
                     if (t.length < 4 || t.length > 150) return;
                     const m = t.match(START_RE);
                     if (!m) return;

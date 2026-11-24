@@ -130,6 +130,7 @@ FIELD_SPECS = [
     ("RAWDL_ADV_REMOVE_DOMAIN_NOISE", "Xoá noise riêng theo domain", "checkbox", None, "simple"),
     ("RAWDL_DIRECT_DOWNLOAD_ENABLED", "Tải PDF trực tiếp từ web (bấm nút do site cung cấp, vd 'Tải PDF')", "checkbox", None, "simple"),
     ("RAWDL_PDF_SMART_CROP", "Crop PDF thông minh", "checkbox", None, "simple"),
+    ("RAWDL_PROFILE_ENABLED", "Dùng profile Chrome cố định (lưu session đăng nhập, đăng nhập 1 lần)", "checkbox", None, "simple"),
     ("RAWDL_START_CHAPTER", "Chương bắt đầu", "entry", None, "advanced"),
     ("RAWDL_END_CHAPTER", "Chương kết thúc", "entry", None, "advanced"),
     ("RAWDL_URL_TEMPLATE", "URL template (dùng {} thay số chương)", "entry", None, "advanced"),
