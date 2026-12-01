@@ -1322,6 +1322,53 @@ def find_next_chapter_url(driver):
         pass
 
     try:
+        # ---- Chiến lược 0c: nút <button> (trang SPA, không có href) ----
+        # Bấm nút rồi đọc URL mới. Đặt TRƯỚC chiến lược 2/3 vì hai chiến lược
+        # đó quét keyword rất rộng ("next", "tiếp"...), dễ bắt nhầm link khác.
+        #
+        # Khớp theo 2 mức để vừa rộng vừa không bấm nhầm:
+        #  - PREFIX: nhãn (aria-label / title / chữ hiển thị) BẮT ĐẦU bằng cụm
+        #    nói rõ là chương kế. Dùng "bắt đầu bằng" vì title thường có dạng
+        #    "Chương sau: Chương 2 ...".
+        #  - EXACT : nhãn phải ĐÚNG HỆT các chữ ngắn/mơ hồ (next, tiếp, »...).
+        #    Không dùng "chứa" cho nhóm này để khỏi dính nút phân trang khác.
+        BTN_PREFIX = ["chương sau", "chương tiếp", "chương kế", "chương kế tiếp",
+                      "chap sau", "chap tiếp", "next chapter", "next chap",
+                      "下一章"]
+        BTN_EXACT = ["next", "tiếp", "tiếp theo", "sau", "kế tiếp",
+                     "»", "›", ">>", ">", "→"]
+        btn = driver.execute_script("""
+            const prefixes = arguments[0], exacts = arguments[1];
+            const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            for (const el of document.querySelectorAll('button, [role="button"]')) {
+                const labels = [norm(el.getAttribute('aria-label')),
+                                norm(el.getAttribute('title')),
+                                norm(el.innerText)].filter(Boolean);
+                for (const l of labels) {
+                    if (prefixes.some(p => l.startsWith(p)) || exacts.includes(l)) {
+                        return el;
+                    }
+                }
+            }
+            return null;
+        """, BTN_PREFIX, BTN_EXACT)
+
+        if btn is not None:
+            # Chương cuối: nút bị vô hiệu hoá → không còn chương sau
+            if (btn.get_attribute("disabled") is not None
+                    or btn.get_attribute("aria-disabled") == "true"):
+                return None
+            before = driver.current_url
+            # Click bằng JS để khỏi bị overlay/quảng cáo che mất nút
+            driver.execute_script("arguments[0].click();", btn)
+            for _ in range(20):          # chờ tối đa ~6 giây URL đổi
+                time.sleep(0.3)
+                if driver.current_url != before:
+                    return driver.current_url
+            return None                  # bấm mà URL không đổi → coi như hết chương
+    except Exception:
+        pass
+    try:
         # Chiến lược 1: CSS selector phổ biến
         css_selectors = [
             "a.btn.next_page",        # xtruyen.vn
