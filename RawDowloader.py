@@ -205,6 +205,36 @@ def print_progress(done, total):
 # sau đó vẫn chạy song song bình thường như cũ, không bị ảnh hưởng.
 _driver_create_lock = threading.Lock()
 
+# Cache chromedriver đã patch, để UC không tải + patch lại mỗi lần mở Chrome
+DRIVER_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".rawdl_driver")
+
+
+def _cached_driver_path(chrome_version):
+    """Trả về đường dẫn driver đã cache theo major version Chrome, hoặc None."""
+    if not chrome_version:
+        return None
+    if os.path.isdir(DRIVER_CACHE_DIR):
+        for name in os.listdir(DRIVER_CACHE_DIR):
+            if name.startswith(f"chromedriver_{chrome_version}."):
+                return os.path.join(DRIVER_CACHE_DIR, name)
+    return None
+
+
+def _save_driver_to_cache(driver, chrome_version):
+    """Lưu bản driver đã patch mà UC vừa tạo, cho các lần mở sau dùng lại."""
+    if not chrome_version:
+        return
+    try:
+        src = driver.patcher.executable_path
+        ext = os.path.splitext(src)[1]
+        os.makedirs(DRIVER_CACHE_DIR, exist_ok=True)
+        dst = os.path.join(DRIVER_CACHE_DIR, f"chromedriver_{chrome_version}{ext}")
+        if not os.path.exists(dst):
+            tmp = dst + ".tmp"
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+    except Exception as e:
+        log_err(f"[Driver] Không cache được chromedriver: {e}")
 
 def get_local_chrome_version():
     """Tự dò version Chrome ĐANG CÀI trên máy, để ép undetected-chromedriver
@@ -363,8 +393,26 @@ def create_driver(profile_dir=None):
         if profile_dir:
             os.makedirs(profile_dir, exist_ok=True)
             uc_kwargs["user_data_dir"] = os.path.abspath(profile_dir)
-        driver = uc.Chrome(options=options, use_subprocess=True,
-                           version_main=chrome_version, **uc_kwargs)
+        cached = _cached_driver_path(chrome_version)
+        if cached:
+            uc_kwargs["driver_executable_path"] = cached
+        try:
+            driver = uc.Chrome(options=options, use_subprocess=True,
+                               version_main=chrome_version, **uc_kwargs)
+        except Exception:
+            if not cached:
+                raise
+            # Bản cache hỏng → xóa đi, để UC tải lại bản mới
+            log_err(f"[Driver] Bản cache lỗi, xóa và tải lại: {cached}")
+            try:
+                os.remove(cached)
+            except OSError:
+                pass
+            uc_kwargs.pop("driver_executable_path", None)
+            driver = uc.Chrome(options=options, use_subprocess=True,
+                               version_main=chrome_version, **uc_kwargs)
+        if not cached:
+            _save_driver_to_cache(driver, chrome_version)
 
     # Tiêm script chống disable-devtool vào MỌI trang mới trong suốt phiên
     # làm việc của driver này (addScriptToEvaluateOnNewDocument chạy trước

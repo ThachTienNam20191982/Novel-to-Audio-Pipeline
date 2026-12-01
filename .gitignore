@@ -9,6 +9,7 @@ venv/
 .venv/
 .env/
 .rawdl_profile
+.rawdl_driver
 
 # OS files
 .DS_Store
